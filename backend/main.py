@@ -16730,9 +16730,9 @@ def call_llm_api(prompt, label, openai_key, gemini_key, nvidia_key, model_overri
     local_model = os.getenv("LOCAL_LLM_MODEL", "qwen3-30b")
 
     # API de IA de CorporativoQbank vía gateway de RoadsNetworks (gpt-oss-120b,
-    # formato OpenAI, facturación por token). Se usa como respaldo final, después
-    # de los proveedores gratuitos, porque a diferencia del modelo propio (costo
-    # fijo) esta se cobra por uso.
+    # formato OpenAI, facturación por token). Segundo en prioridad, justo después
+    # del modelo propio: se cobra por uso, pero da mejores respuestas que los
+    # proveedores gratuitos, que quedan como último respaldo.
     roads_key = os.getenv("ROADS_API_KEY")
     roads_base_url = os.getenv("ROADS_API_BASE_URL", "https://ia.roadsnetworks.com/v1").rstrip("/")
     roads_model = os.getenv("ROADS_API_MODEL", "gpt-oss-120b")
@@ -16749,9 +16749,10 @@ def call_llm_api(prompt, label, openai_key, gemini_key, nvidia_key, model_overri
 
 
     # Determinar orden de prioridad según model_override
-    # Modelo propio primero si está configurado (reemplaza a los gratuitos), luego
-    # Gemini, NVIDIA y OpenAI como respaldo.
-    priority = (["local"] if local_key else []) + ["gemini", "nvidia", "openai"] + (["roads_api"] if roads_key else [])
+    # Primero los dos modelos "fuertes" (modelo propio y API RoadsNetworks), y
+    # solo si ambos fallan se cae a los gratuitos (Gemini, NVIDIA, OpenAI) como
+    # último respaldo.
+    priority = (["local"] if local_key else []) + (["roads_api"] if roads_key else []) + ["gemini", "nvidia", "openai"]
     if model_override:
         m_lower = str(model_override).lower()
         preferred = None
