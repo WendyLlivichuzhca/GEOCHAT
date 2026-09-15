@@ -16716,8 +16716,8 @@ def enviar_difusion_notificacion():
 def call_llm_api(prompt, label, openai_key, gemini_key, nvidia_key, model_override=None, return_errors=False, temperature=0.3):
     """
     Realiza una consulta a los modelos de lenguaje configurados (modelo propio de
-    CorporativoQbank, NVIDIA NIM, Gemini, OpenAI) siguiendo la prioridad estándar o el
-    modelo solicitado por model_override.
+    CorporativoQbank, Gemini, NVIDIA NIM, OpenAI, API RoadsNetworks) siguiendo la
+    prioridad estándar o el modelo solicitado por model_override.
     """
     response_text = ""
     errors = []
@@ -16728,6 +16728,14 @@ def call_llm_api(prompt, label, openai_key, gemini_key, nvidia_key, model_overri
     local_key = os.getenv("LOCAL_LLM_API_KEY")
     local_base_url = os.getenv("LOCAL_LLM_BASE_URL", "http://64.76.2.100:8000/v1").rstrip("/")
     local_model = os.getenv("LOCAL_LLM_MODEL", "qwen3-30b")
+
+    # API de IA de CorporativoQbank vía gateway de RoadsNetworks (gpt-oss-120b,
+    # formato OpenAI, facturación por token). Se usa como respaldo final, después
+    # de los proveedores gratuitos, porque a diferencia del modelo propio (costo
+    # fijo) esta se cobra por uso.
+    roads_key = os.getenv("ROADS_API_KEY")
+    roads_base_url = os.getenv("ROADS_API_BASE_URL", "https://ia.roadsnetworks.com/v1").rstrip("/")
+    roads_model = os.getenv("ROADS_API_MODEL", "gpt-oss-120b")
 
     # Escribir el prompt a un archivo temporal para depuración
     try:
@@ -16743,17 +16751,22 @@ def call_llm_api(prompt, label, openai_key, gemini_key, nvidia_key, model_overri
     # Determinar orden de prioridad según model_override
     # Modelo propio primero si está configurado (reemplaza a los gratuitos), luego
     # Gemini, NVIDIA y OpenAI como respaldo.
-    priority = ["local", "gemini", "nvidia", "openai"] if local_key else ["gemini", "nvidia", "openai"]
+    priority = (["local"] if local_key else []) + ["gemini", "nvidia", "openai"] + (["roads_api"] if roads_key else [])
     if model_override:
         m_lower = str(model_override).lower()
+        preferred = None
         if ("qwen" in m_lower or "propio" in m_lower or "local" in m_lower) and local_key:
-            priority = ["local", "gemini", "nvidia", "openai"]
+            preferred = "local"
+        elif ("gpt-oss" in m_lower or "roadsnetworks" in m_lower or "roads" in m_lower) and roads_key:
+            preferred = "roads_api"
         elif "gemini" in m_lower and gemini_key:
             priority = ["gemini", "nvidia", "openai"]
         elif ("gpt" in m_lower or "openai" in m_lower) and openai_key:
             priority = ["openai", "gemini", "nvidia"]
         elif ("nvidia" in m_lower or "llama" in m_lower) and nvidia_key:
             priority = ["nvidia", "gemini", "openai"]
+        if preferred:
+            priority = [preferred] + [p for p in priority if p != preferred]
 
     # Intentar los proveedores en el orden determinado
     for provider in priority:
@@ -16925,7 +16938,51 @@ def call_llm_api(prompt, label, openai_key, gemini_key, nvidia_key, model_overri
                 err_msg = f"OpenAI: Excepción - {str(e)}"
                 logger.error(f"Error consultando OpenAI API en {label}: {e}")
                 errors.append(err_msg)
-                
+
+        elif provider == "roads_api":
+            if not roads_key:
+                errors.append("API RoadsNetworks: API Key no configurada en el servidor.")
+                continue
+            try:
+                model_name = roads_model
+                if model_override and "gpt-oss" in str(model_override).lower():
+                    model_name = model_override
+                headers = {
+                    "Authorization": f"Bearer {roads_key}",
+                    "Content-Type": "application/json"
+                }
+                payload = {
+                    "model": model_name,
+                    "reasoning_effort": "low",
+                    "messages": [
+                        {"role": "system", "content": "Responde siempre en español."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    "max_tokens": 2000,
+                    "temperature": temperature
+                }
+                r = requests.post(f"{roads_base_url}/chat/completions", json=payload, headers=headers, timeout=40)
+                if r.status_code == 200:
+                    res_json = r.json()
+                    response_text = res_json['choices'][0]['message']['content']
+                    logger.info(f"{label} (API RoadsNetworks - {model_name}): Exitosa")
+                elif r.status_code == 401:
+                    err_msg = "API RoadsNetworks: API Key inválida (401)."
+                    logger.error(f"{err_msg} en {label}")
+                    errors.append(err_msg)
+                elif r.status_code == 429:
+                    err_msg = "API RoadsNetworks: Límite de velocidad o presupuesto agotado (429)."
+                    logger.warning(f"{err_msg} en {label}")
+                    errors.append(err_msg)
+                else:
+                    err_msg = f"API RoadsNetworks: Error {r.status_code} - {r.text[:120]}"
+                    logger.error(f"Error consultando API RoadsNetworks en {label}: {r.status_code} - {r.text[:200]}")
+                    errors.append(err_msg)
+            except Exception as e:
+                err_msg = f"API RoadsNetworks: Excepción - {str(e)}"
+                logger.error(f"Error consultando API RoadsNetworks en {label}: {e}")
+                errors.append(err_msg)
+
     if return_errors:
         return response_text, errors
     return response_text
