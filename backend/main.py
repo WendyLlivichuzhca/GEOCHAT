@@ -176,6 +176,33 @@ def is_locally_launched_and_running(device_id):
     return proc.poll() is None
 
 
+def keyword_trigger_matches(auto, disparador, texto):
+    """Compara la palabra clave respetando la coincidencia elegida en el disparador:
+    'Mensaje exacto' exige que el mensaje sea solo la palabra; si no, basta con que la contenga.
+    No distingue mayúsculas ni tildes."""
+    coincidencia = ""
+    try:
+        for node in json.loads(auto.get("nodos") or "[]"):
+            if node.get("type") == "triggerNode":
+                coincidencia = ((node.get("data") or {}).get("config") or {}).get("coincidencia") or ""
+                break
+    except Exception:
+        pass
+
+    def normalizar(valor):
+        sin_tildes = unicodedata.normalize("NFD", str(valor or "").lower())
+        return "".join(c for c in sin_tildes if unicodedata.category(c) != "Mn").strip()
+
+    clave = normalizar(disparador)
+    mensaje = normalizar(texto)
+    if not clave or not mensaje:
+        return False
+    if coincidencia == "Mensaje exacto":
+        signos = " .,;:!?¡¿\"'*_"
+        return mensaje.strip(signos) == clave.strip(signos)
+    return clave in mensaje
+
+
 def _reap_if_dead(pid):
     """True si `pid` es un hijo nuestro que ya terminó (zombi) y se acaba de recoger.
     Sin esto, os.kill(pid, 0) cree que un bridge muerto sigue vivo y nunca se relanza."""
@@ -8097,7 +8124,7 @@ def meta_webhook():
                     elif is_smart:
                         matched = match_smart_trigger_ai(disparador, text_body, user_id)
                     else:
-                        matched = (disparador == texto_recibido or disparador in texto_recibido)
+                        matched = keyword_trigger_matches(auto, disparador, texto_recibido)
                         
                     if matched:
                         cursor.execute("DELETE FROM automatizacion_esperas WHERE contacto_jid = %s AND usuario_id = %s", (recipient_jid, user_id))
@@ -8578,9 +8605,7 @@ def whatsapp_webhook():
                             matched = match_smart_trigger_ai(disparador, texto_original, user_id)
                         else:
                             # Coincidencia tradicional (exacto o contiene con tolerancia a tildes/mayúsculas)
-                            disp_norm = strip_accents(disparador)
-                            text_norm = strip_accents(texto_recibido or texto_original or "")
-                            matched = (disp_norm == text_norm or disp_norm in text_norm or disparador in (texto_recibido or ""))
+                            matched = keyword_trigger_matches(auto, disparador, texto_recibido or texto_original)
                             
                         if matched:
                             # LIMPIAR CUALQUIER ESPERA PREVIA (REINICIAR FLUJO)
