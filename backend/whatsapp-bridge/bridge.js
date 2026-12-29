@@ -25,6 +25,8 @@ const backendDir = path.resolve(bridgeDir, '..');
 const mediaRoot = path.join(backendDir, 'media');
 const profilePicturesRoot = path.join(mediaRoot, 'imagenes', 'perfiles');
 
+const MAX_MEDIA_BYTES = (Number(process.env.MAX_MEDIA_MB) || 100) * 1024 * 1024;
+
 const logger = pino({
   level: process.env.LOG_LEVEL || 'info',
   timestamp: pino.stdTimeFunctions.isoTime,
@@ -96,6 +98,7 @@ let reconnectTimer;
 let profilePictureTimer;
 let identitySyncTimer;
 let reconnectAttempts = 0;
+let ownNameLearned = false;
 let isShuttingDown = false;
 let profilePicturesSyncing = false;
 let profilePictureSyncRounds = 0;
@@ -179,6 +182,11 @@ async function execute(sql, params = []) {
 async function queryOne(sql, params = []) {
   const rows = await execute(sql, params);
   return rows[0] || null;
+}
+
+async function queryAll(sql, params = []) {
+  const rows = await execute(sql, params);
+  return Array.isArray(rows) ? rows : [];
 }
 
 async function pnFromLid(lid) {
@@ -1291,6 +1299,7 @@ function getMediaInfo(message) {
   return {
     mime: media.mimetype || null,
     fileName: media.fileName || media.title || null,
+    size: Number(media.fileLength?.toNumber?.() ?? media.fileLength ?? 0),
   };
 }
 
@@ -2517,7 +2526,7 @@ async function saveMessage(message, upsertType, options = {}) {
     sentAt = new Date();
   }
   const kind = getMessageKind(message.message);
-  const text = getMessageText(message.message);
+  let text = getMessageText(message.message);
   const media = getMediaInfo(message.message);
   const quotedInfo = getQuotedMessageContext(message.message);
 
@@ -2538,6 +2547,18 @@ async function saveMessage(message, upsertType, options = {}) {
   const incrementUnread = !message.key?.fromMe && upsertType === 'notify';
   const displayName = fromMe ? phoneFromJid(remoteJid) : displayNameForWebhook({ pushName: message.pushName }, remoteJid);
   const pushName = cleanText(message.pushName);
+
+  // Cuentas WhatsApp normales (no Business) no envían su nombre al vincular.
+  // Los mensajes enviados desde el celular traen el nombre de perfil propio: lo aprovechamos
+  // (setDeviceState solo reemplaza nombres genéricos, nunca uno que el usuario ya haya puesto).
+  if (fromMe && pushName && !ownNameLearned && !looksLikePhoneAlias(pushName, remoteJid)) {
+    ownNameLearned = true;
+    setDeviceState('conectado', { name: pushName }).catch((nameErr) => {
+      ownNameLearned = false;
+      logger.warn({ error: nameErr?.message }, 'Could not learn own profile name from outgoing message');
+    });
+  }
+
   const cachedIdentity = getCachedContactIdentity(remoteJid) || (fromMe ? await getStoredContactIdentity(remoteJid) : null);
   const trustedCachedName = cachedIdentity?.name || cachedIdentity?.pushName || cachedIdentity?.verifiedName || cachedIdentity?.notifyName || null;
   const safeOutboundName = fromMe && trustedCachedName && !looksLikePhoneAlias(trustedCachedName, remoteJid) ? trustedCachedName : null;
@@ -2610,7 +2631,18 @@ async function saveMessage(message, upsertType, options = {}) {
   }
 
   let urlMedia = null;
-  if (['imagen', 'audio', 'video', 'documento', 'sticker'].includes(kind) && message.message) {
+  // Los adjuntos muy grandes no se descargan: se cargan enteros en memoria y frenan
+  // la cola de mensajes. El mensaje se guarda igual, con un aviso.
+  const tooBig = media.size > MAX_MEDIA_BYTES;
+  if (tooBig) {
+    const mb = Math.round(media.size / (1024 * 1024));
+    text = [text, `📎 ${media.fileName || 'Archivo'} (${mb} MB): demasiado grande para GeoChat, ábrelo en WhatsApp.`]
+      .filter(Boolean)
+      .join('\n');
+    logger.warn({ messageId: message.key.id, sizeBytes: media.size }, 'Media skipped: larger than limit');
+  }
+
+  if (!tooBig && ['imagen', 'audio', 'video', 'documento', 'sticker'].includes(kind) && message.message) {
     try {
       const buffer = await downloadMediaMessage(
         message,
@@ -3581,18 +3613,10 @@ async function sendMessage(jid, payload) {
       }
     };
   } else if (type === 'buttons') {
-    const { buttons, text, footer, header } = payload;
-    // Formato compatible con versiones recientes de Baileys para botones interactivos
-    messageContent = {
-      text: text || '',
-      footer: footer || '',
-      buttons: (buttons || []).map(b => ({
-        buttonId: b.id || b.buttonId,
-        buttonText: { displayText: b.label || b.text },
-        type: 1
-      })),
-      headerType: 1
-    };
+    // WhatsApp ya no muestra los botones antiguos (Baileys 7.2.4+ los rechaza).
+    // El backend ya incluye las opciones numeradas en el texto: se envía como texto.
+    const { text, footer } = payload;
+    messageContent = { text: [text, footer].filter(Boolean).join('\n\n') };
   } else if (type === 'reaction') {
     if (!targetMessageId) return { error: 'targetMessageId is required for reaction' };
     messageContent = {
@@ -4348,7 +4372,8 @@ async function startSocket() {
       await saveCreds();
       const meObj = state.creds?.me;
       const pushNameVal = state.creds?.pushName;
-      logger.info({ me: meObj, pushName: pushNameVal, update }, 'Creds.update event triggered - Checking profile name');
+      // No registrar `update`: contiene las claves secretas de la sesión de WhatsApp.
+      logger.info({ pushName: pushNameVal, fields: Object.keys(update || {}) }, 'Creds.update event');
       const profileName = meObj?.name || 
                           meObj?.verifiedName || 
                           pushNameVal || 

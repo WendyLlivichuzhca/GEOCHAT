@@ -176,6 +176,16 @@ def is_locally_launched_and_running(device_id):
     return proc.poll() is None
 
 
+def _reap_if_dead(pid):
+    """True si `pid` es un hijo nuestro que ya terminó (zombi) y se acaba de recoger.
+    Sin esto, os.kill(pid, 0) cree que un bridge muerto sigue vivo y nunca se relanza."""
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done == pid
+    except (ChildProcessError, OSError):
+        return False
+
+
 def is_bridge_running(device_id):
     """Verifica si el bridge de Node.js está corriendo para el device_id dado."""
     lock_path = os.path.join(BRIDGE_DIR, f'.bridge.device{device_id}.lock')
@@ -190,7 +200,7 @@ def is_bridge_running(device_id):
                         res = subprocess.run(['tasklist', '/FI', f'PID eq {pid}'], capture_output=True, text=True)
                         if str(pid) in res.stdout:
                             return True
-                    else:
+                    elif not _reap_if_dead(pid):
                         try:
                             os.kill(pid, 0)
                             return True
@@ -22564,6 +22574,48 @@ def run_inactivity_scheduler():
 
 
 
+def run_bridge_watchdog(interval_seconds=60):
+    """Cada minuto: relanza los bridges de líneas 'conectado' que se hayan caído
+    y cierra los que ya no corresponden a ninguna línea registrada."""
+    import glob
+    while True:
+        time.sleep(interval_seconds)
+        conn = None
+        cursor = None
+        try:
+            conn = get_connection()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("SELECT id, usuario_id, estado, color FROM dispositivos")
+            devices = cursor.fetchall()
+        except Exception as e:
+            # Sin lista fiable de líneas no se toca ningún proceso
+            logger.error(f"[BridgeWatchdog] No se pudo leer las líneas: {e}")
+            continue
+        finally:
+            if cursor: cursor.close()
+            if conn: conn.close()
+
+        known_ids = {int(d["id"]) for d in devices}
+        for lock_path in glob.glob(os.path.join(BRIDGE_DIR, '.bridge.device*.lock')):
+            match = re.search(r'device(\d+)\.lock$', lock_path)
+            if match and int(match.group(1)) not in known_ids:
+                logger.warning(f"[BridgeWatchdog] Cerrando bridge sobrante device_id={match.group(1)}")
+                try:
+                    stop_whatsapp_bridge(int(match.group(1)))
+                except Exception as e:
+                    logger.error(f"[BridgeWatchdog] No se pudo cerrar: {e}")
+
+        for dev in devices:
+            if dev.get("estado") != "conectado" or dev.get("color") == "cloud":
+                continue
+            try:
+                if not is_bridge_running(dev["id"]):
+                    logger.warning(f"[BridgeWatchdog] Bridge caído, relanzando device_id={dev['id']}")
+                    start_whatsapp_bridge(dev["usuario_id"], dev["id"])
+            except Exception as e:
+                logger.error(f"[BridgeWatchdog] Error con device_id={dev.get('id')}: {e}")
+
+
 def start_all_connected_bridges_on_boot():
     """Busca todos los dispositivos conectados que no sean Cloud API y arranca sus bridges al iniciar el servidor."""
     # Esperamos unos segundos para dejar que Flask inicialice completamente
@@ -23452,6 +23504,7 @@ if __name__ == "__main__":
     t_messages = threading.Thread(target=run_scheduled_messages_scheduler)
     t_messages.daemon = True
     t_messages.start()
+    threading.Thread(target=run_bridge_watchdog, daemon=True).start()
     t_bridges = threading.Thread(target=start_all_connected_bridges_on_boot)
     t_bridges.daemon = True
     t_bridges.start()
